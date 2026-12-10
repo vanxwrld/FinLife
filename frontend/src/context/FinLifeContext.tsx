@@ -1,5 +1,4 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import type { Session, User } from '@supabase/supabase-js';
 import * as Network from 'expo-network';
 import {
   createContext,
@@ -11,28 +10,38 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { AppState } from 'react-native';
 
 import { emptyGroup } from '@/data/demoData';
 import { useStoredState } from '@/hooks/useStoredState';
-import { supabase } from '@/lib/supabase';
+import {
+  authApi,
+  dataApi,
+  groupsApi,
+  loadStoredSession,
+  notificationsApi,
+  saveStoredSession,
+  subscribeApiSession,
+  transactionsApi,
+  type ApiSession,
+} from '@/lib/api';
+import {
+  registerForPushNotificationsAsync,
+  subscribePushNotifications,
+} from '@/lib/pushNotifications';
 import type {
   DraftTx,
   Group,
-  GroupMemberInfo,
   GroupStats,
   InvitationPreview,
   Notice,
-  NoticeIconKey,
-  NoticeTarget,
   Tx,
   UserProfile,
 } from '@/types/finlife';
-import type { Tone } from '@/constants/theme';
 import {
   dateAt,
   formatDots,
   generateId,
-  money,
   parseNumber,
   personalBalance,
   totals,
@@ -51,6 +60,7 @@ type SimpleResult = { ok: true } | { ok: false; error: string };
 type FinLifeContextValue = {
   hydrated: boolean;
   loadingData: boolean;
+  syncError: string;
   session: string;
   userId: string;
   profile: UserProfile;
@@ -111,10 +121,23 @@ type FinLifeContextValue = {
     confirm: string;
   }) => Promise<AuthResult>;
   logout: () => Promise<void>;
+  updateProfile: (params: { name: string; username: string }) => Promise<SimpleResult>;
+  changePassword: (params: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) => Promise<SimpleResult>;
   createGroup: (
     name: string,
     description: string
   ) => Promise<{ ok: true; group: Group } | { ok: false; error: string }>;
+  updateGroup: (
+    groupId: string,
+    name: string,
+    description: string
+  ) => Promise<SimpleResult>;
+  deleteGroup: (groupId: string) => Promise<SimpleResult>;
+  removeGroupMember: (groupId: string, memberId: string) => Promise<SimpleResult>;
   previewInvitation: (params: {
     code?: string;
     groupId?: string;
@@ -125,7 +148,7 @@ type FinLifeContextValue = {
   searchInviteUsers: (query: string, groupId: string) => Promise<UserProfile[]>;
   inviteUserToGroup: (groupId: string, target: UserProfile) => Promise<SimpleResult>;
   markNoticeRead: (noticeId: string) => Promise<void>;
-  sendReminder: (memberName: string) => Promise<void>;
+  sendReminder: (memberName: string) => Promise<SimpleResult>;
   retrySyncNow: () => Promise<string | null>;
   refreshAll: () => Promise<void>;
   getGroupStats: (g: Group) => GroupStats;
@@ -139,107 +162,11 @@ function isNetworkConnected(state: Network.NetworkState): boolean {
   return true;
 }
 
-function mapAuthError(message: string): string {
-  const lower = message.toLowerCase();
-  if (lower.includes('invalid login credentials')) {
-    return 'Email atau kata sandi salah';
-  }
-  if (lower.includes('email not confirmed')) {
-    return 'Email belum dikonfirmasi. Cek kotak masuk atau folder spam.';
-  }
-  if (lower.includes('user already registered') || lower.includes('already exists')) {
-    return 'Email sudah dipakai. Silakan masuk.';
-  }
-  if (lower.includes('password should be at least')) {
-    return 'Kata sandi minimal 8 karakter';
-  }
-  if (lower.includes('different from the old password') || lower.includes('same_password')) {
-    return 'Kata sandi baru harus berbeda dari kata sandi sebelumnya.';
-  }
-  if (lower.includes('rate limit') || lower.includes('security purposes') || lower.includes('seconds')) {
-    return 'Terlalu sering meminta kode. Tunggu beberapa detik lalu coba lagi.';
-  }
-  if (lower.includes('expired')) {
-    return 'Kode OTP sudah kedaluwarsa. Tekan "Kirim ulang kode" untuk meminta kode baru.';
-  }
-  if (lower.includes('otp') || lower.includes('token') || lower.includes('invalid')) {
-    return 'Kode OTP salah atau sudah tidak berlaku. Periksa 6 digit kode di emailmu.';
-  }
-  if (lower.includes('network') || lower.includes('fetch')) {
-    return 'Gagal terhubung ke server. Periksa koneksi internetmu.';
-  }
-  return message;
-}
-
-type DbProfileRow = {
-  id: string;
-  email: string;
-  name: string;
-  username: string;
-};
-
-type DbGroupRow = {
-  id: string;
-  name: string;
-  description: string;
-  invite_code: string;
-  created_by: string | null;
-};
-
-type DbGroupMemberRow = {
-  group_id: string;
-  user_id: string;
-  role: 'admin' | 'member';
-  profiles: DbProfileRow | DbProfileRow[] | null;
-};
-
-type DbDepositRow = {
-  id: string;
-  group_id: string;
-  user_id: string;
-  title: string;
-  amount: number;
-  date: string;
-  edited: boolean;
-  deleted: boolean;
-};
-
-type DbExpenseRow = {
-  id: string;
-  group_id: string;
-  paid_by: string;
-  created_by: string;
-  title: string;
-  amount: number;
-  date: string;
-  split: Record<string, number> | null;
-  custom: boolean;
-  edited: boolean;
-  deleted: boolean;
-};
-
-type DbNoticeRow = {
-  id: string;
-  group_id: string | null;
-  title: string;
-  text: string;
-  icon: NoticeIconKey;
-  tone: Tone;
-  target: NoticeTarget;
-  ref: string | null;
-  read: boolean;
-  created_at: string;
-};
-
-function unwrapProfile(p: DbProfileRow | DbProfileRow[] | null): DbProfileRow | null {
-  if (!p) return null;
-  return Array.isArray(p) ? p[0] ?? null : p;
-}
-
 export function FinLifeProvider({ children }: { children: ReactNode }) {
-  const [authSession, setAuthSession] = useState<Session | null>(null);
+  const [authSession, setAuthSession] = useState<ApiSession | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
+  const [syncError, setSyncError] = useState('');
 
   const [profile, setProfile] = useState<UserProfile>({
     id: '',
@@ -285,7 +212,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
     shares: {},
   });
 
-  const user: User | null = authSession?.user ?? null;
+  const user = authSession?.user ?? null;
   const userId = user?.id ?? '';
   const sessionEmail = user?.email ?? profile.email ?? '';
 
@@ -311,227 +238,71 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
     [cacheKey]
   );
 
-  const loadCache = useCallback(
-    async (uid: string) => {
-      try {
-        const raw = await AsyncStorage.getItem(`finlife-sb-cache-${uid}`);
-        if (!raw) return;
-        const parsed = JSON.parse(raw) as {
-          profile?: UserProfile;
-          groups?: Group[];
-          tx?: Tx[];
-          notices?: Notice[];
-        };
-        if (parsed.profile) setProfile(parsed.profile);
-        if (parsed.groups) setServerGroups(parsed.groups);
-        if (parsed.tx) setServerTx(parsed.tx);
-        if (parsed.notices) setNotices(parsed.notices);
-      } catch {
-        // Ignore invalid cache
-      }
-    },
-    []
-  );
+  const loadCache = useCallback(async (uid: string) => {
+    try {
+      const raw = await AsyncStorage.getItem(`finlife-sb-cache-${uid}`);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        profile?: UserProfile;
+        groups?: Group[];
+        tx?: Tx[];
+        notices?: Notice[];
+      };
+      if (parsed.profile) setProfile(parsed.profile);
+      if (parsed.groups) setServerGroups(parsed.groups);
+      if (parsed.tx) setServerTx(parsed.tx);
+      if (parsed.notices) setNotices(parsed.notices);
+    } catch {
+      // Ignore invalid cache
+    }
+  }, []);
 
   const refreshAll = useCallback(async () => {
-    const activeUser = authSession?.user;
-    if (!activeUser) return;
+    if (!authSession?.user?.id) return;
 
     setLoadingData(true);
     try {
-      const { data: profRow } = await supabase
-        .from('profiles')
-        .select('id, email, name, username')
-        .eq('id', activeUser.id)
-        .maybeSingle<DbProfileRow>();
-
-      const fallbackName =
-        (activeUser.user_metadata?.name as string | undefined) ||
-        activeUser.email?.split('@')[0] ||
-        'Pengguna';
-      const fallbackUser =
-        (activeUser.user_metadata?.username as string | undefined) ||
-        activeUser.email?.split('@')[0]?.toLowerCase() ||
-        'user';
-
-      const resolvedProfile: UserProfile = profRow
-        ? profRow
-        : {
-            id: activeUser.id,
-            email: activeUser.email ?? '',
-            name: fallbackName,
-            username: fallbackUser,
-          };
-
-      if (!profRow) {
-        await supabase.from('profiles').upsert(
-          {
-            id: activeUser.id,
-            email: resolvedProfile.email,
-            name: resolvedProfile.name,
-            username: resolvedProfile.username,
-          },
-          { onConflict: 'id' }
-        );
-      }
-      setProfile(resolvedProfile);
-
-      const [groupsRes, membersRes, depositsRes, expensesRes, noticesRes] =
-        await Promise.all([
-          supabase
-            .from('groups')
-            .select('id, name, description, invite_code, created_by')
-            .order('created_at', { ascending: true }),
-          supabase
-            .from('group_members')
-            .select('group_id, user_id, role, profiles(id, email, name, username)'),
-          supabase
-            .from('deposits')
-            .select('id, group_id, user_id, title, amount, date, edited, deleted')
-            .order('date', { ascending: false }),
-          supabase
-            .from('expenses')
-            .select(
-              'id, group_id, paid_by, created_by, title, amount, date, split, custom, edited, deleted'
-            )
-            .order('date', { ascending: false }),
-          supabase
-            .from('notifications')
-            .select('id, group_id, title, text, icon, tone, target, ref, read, created_at')
-            .eq('user_id', activeUser.id)
-            .order('created_at', { ascending: false }),
-        ]);
-
-      const groupRows = (groupsRes.data ?? []) as DbGroupRow[];
-      const memberRows = (membersRes.data ?? []) as DbGroupMemberRow[];
-      const depositRows = (depositsRes.data ?? []) as DbDepositRow[];
-      const expenseRows = (expensesRes.data ?? []) as DbExpenseRow[];
-      const noticeRows = (noticesRes.data ?? []) as DbNoticeRow[];
-
-      const nameByUserId = new Map<string, string>();
-      nameByUserId.set(resolvedProfile.id, resolvedProfile.name);
-
-      const membersByGroup = new Map<string, GroupMemberInfo[]>();
-      for (const row of memberRows) {
-        const p = unwrapProfile(row.profiles);
-        const memberName = p?.name ?? 'Anggota';
-        const memberUsername = p?.username ?? 'anggota';
-        nameByUserId.set(row.user_id, memberName);
-
-        const list = membersByGroup.get(row.group_id) ?? [];
-        if (!list.some((item) => item.id === row.user_id)) {
-          list.push({
-            id: row.user_id,
-            name: memberName,
-            username: memberUsername,
-            role: row.role,
-          });
-        }
-        membersByGroup.set(row.group_id, list);
+      const res = await dataApi.getBootstrap();
+      if (!res.ok) {
+        setSyncError(res.error);
+        return;
       }
 
-      const mappedGroups: Group[] = groupRows.map((g) => {
-        const mList = membersByGroup.get(g.id) ?? [];
-        const me = mList.find((m) => m.id === activeUser.id);
-        return {
-          id: g.id,
-          name: g.name,
-          description: g.description,
-          inviteCode: g.invite_code,
-          admin: me?.role === 'admin' || g.created_by === activeUser.id,
-          memberList: mList,
-          members: mList.map((m) => m.name),
-        };
-      });
+      setSyncError('');
+      setProfile(res.profile);
+      setServerGroups(res.groups);
+      setServerTx(res.tx);
+      setNotices(res.notices);
 
-      const mappedDeposits: Tx[] = depositRows.map((d) => ({
-        id: d.id,
-        group: d.group_id,
-        kind: 'Setoran',
-        title: d.title,
-        amount: Number(d.amount),
-        who: nameByUserId.get(d.user_id) ?? resolvedProfile.name,
-        whoId: d.user_id,
-        createdById: d.user_id,
-        date: d.date,
-        edited: d.edited,
-        deleted: d.deleted,
-      }));
-
-      const mappedExpenses: Tx[] = expenseRows.map((e) => {
-        const rawSplit = e.split ?? {};
-        const splitByName: Record<string, number> = {};
-        for (const [k, val] of Object.entries(rawSplit)) {
-          const resolvedName = nameByUserId.get(k) ?? k;
-          splitByName[resolvedName] = (splitByName[resolvedName] ?? 0) + Number(val);
-        }
-        return {
-          id: e.id,
-          group: e.group_id,
-          kind: 'Pengeluaran',
-          title: e.title,
-          amount: Number(e.amount),
-          who: nameByUserId.get(e.paid_by) ?? resolvedProfile.name,
-          whoId: e.paid_by,
-          createdById: e.created_by,
-          date: e.date,
-          split: splitByName,
-          custom: e.custom,
-          edited: e.edited,
-          deleted: e.deleted,
-        };
-      });
-
-      const mappedTx = [...mappedDeposits, ...mappedExpenses].sort((a, b) =>
-        b.date.localeCompare(a.date)
-      );
-
-      const mappedNotices: Notice[] = noticeRows.map((n) => ({
-        id: n.id,
-        groupId: n.group_id ?? undefined,
-        title: n.title,
-        text: n.text,
-        time: new Date(n.created_at).getTime(),
-        icon: n.icon,
-        tone: n.tone,
-        target: n.target,
-        ref: n.ref ?? undefined,
-        read: n.read,
-      }));
-
-      setServerGroups(mappedGroups);
-      setServerTx(mappedTx);
-      setNotices(mappedNotices);
       await saveCache({
-        profile: resolvedProfile,
-        groups: mappedGroups,
-        tx: mappedTx,
-        notices: mappedNotices,
+        profile: res.profile,
+        groups: res.groups,
+        tx: res.tx,
+        notices: res.notices,
       });
     } catch {
-      // Retain cached data when offline or temporarily unreachable
+      setSyncError('Gagal menyinkronkan data dari server.');
     } finally {
       setLoadingData(false);
     }
-  }, [authSession?.user, saveCache]);
+  }, [authSession?.user?.id, saveCache]);
 
-  // Listen to Supabase Auth session
+  // Listen to persisted backend API session
   useEffect(() => {
     let mounted = true;
-    supabase.auth
-      .getSession()
-      .then(({ data }) => {
+    loadStoredSession()
+      .then((session) => {
         if (!mounted) return;
-        setAuthSession(data.session ?? null);
-        if (data.session?.user) {
-          void loadCache(data.session.user.id);
+        setAuthSession(session);
+        if (session?.user) {
+          void loadCache(session.user.id);
         }
       })
       .finally(() => {
         if (mounted) setAuthReady(true);
       });
 
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const unsubscribe = subscribeApiSession((nextSession) => {
       setAuthSession(nextSession);
       if (nextSession?.user) {
         void loadCache(nextSession.user.id);
@@ -546,11 +317,11 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
 
     return () => {
       mounted = false;
-      sub.subscription.unsubscribe();
+      unsubscribe();
     };
   }, [loadCache]);
 
-  // Refresh data and subscribe to Supabase Realtime when authenticated
+  // Refresh data on login, foreground resume, and periodic background poll
   const refreshRef = useRef(refreshAll);
   useEffect(() => {
     refreshRef.current = refreshAll;
@@ -560,44 +331,44 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
     if (!userId) return;
     void refreshRef.current();
 
-    const channel = supabase
-      .channel(`finlife-realtime-${userId}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'groups' },
-        () => void refreshRef.current()
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'group_members' },
-        () => void refreshRef.current()
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'deposits' },
-        () => void refreshRef.current()
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'expenses' },
-        () => void refreshRef.current()
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'notifications',
-          filter: `user_id=eq.${userId}`,
-        },
-        () => void refreshRef.current()
-      )
-      .subscribe();
+    const intervalId = setInterval(() => {
+      if (!offline) {
+        void refreshRef.current();
+      }
+    }, 15000);
+
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && !offline) {
+        void refreshRef.current();
+      }
+    });
 
     return () => {
-      void supabase.removeChannel(channel);
+      clearInterval(intervalId);
+      appStateSub.remove();
     };
-  }, [userId]);
+  }, [userId, offline]);
+
+  // Register Expo Push Token & refresh on incoming push notifications
+  useEffect(() => {
+    if (!userId || offline) return;
+
+    let active = true;
+    void registerForPushNotificationsAsync().then((token) => {
+      if (active && token) {
+        void notificationsApi.registerPushToken(token);
+      }
+    });
+
+    const unsubPush = subscribePushNotifications(() => {
+      void refreshRef.current();
+    });
+
+    return () => {
+      active = false;
+      unsubPush();
+    };
+  }, [userId, offline]);
 
   const groups = serverGroups;
 
@@ -645,7 +416,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
     [notices]
   );
 
-  const pushTxToSupabase = useCallback(
+  const pushTxToServer = useCallback(
     async (item: Tx): Promise<boolean> => {
       if (!userId) return false;
       const targetGroup = groups.find((g) => g.id === item.group);
@@ -653,124 +424,31 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
       const findMemberId = (name: string) =>
         memberList.find((m) => m.name === name)?.id ?? userId;
 
-      const isDeposit = item.kind === 'Setoran';
-
       if (item.op === 'delete') {
-        const table = isDeposit ? 'deposits' : 'expenses';
-        const { error } = await supabase
-          .from(table)
-          .update({ deleted: true })
-          .eq('id', item.id);
-        return !error;
+        const res = await transactionsApi.remove(item.id, item.kind);
+        return res.ok;
       }
 
-      if (isDeposit) {
-        if (item.op === 'edit') {
-          const { error } = await supabase
-            .from('deposits')
-            .update({
-              title: item.title,
-              amount: item.amount,
-              date: item.date,
-              edited: true,
-            })
-            .eq('id', item.id);
-          if (error) return false;
-        } else {
-          const { error } = await supabase.from('deposits').upsert(
-            {
-              id: item.id,
-              group_id: item.group,
-              user_id: item.whoId ?? userId,
-              title: item.title,
-              amount: item.amount,
-              date: item.date,
-              edited: Boolean(item.edited),
-              deleted: Boolean(item.deleted),
-            },
-            { onConflict: 'id' }
-          );
-          if (error) return false;
-        }
-      } else {
-        const splitById: Record<string, number> = {};
+      const isDeposit = item.kind === 'Setoran';
+      let splitById: Record<string, number> | undefined;
+      if (!isDeposit) {
+        splitById = {};
         for (const [memberName, shareAmt] of Object.entries(item.split ?? {})) {
           const uid = findMemberId(memberName);
           splitById[uid] = (splitById[uid] ?? 0) + shareAmt;
         }
-        const paidById = item.whoId ?? findMemberId(item.who);
-
-        if (item.op === 'edit') {
-          const { error } = await supabase
-            .from('expenses')
-            .update({
-              paid_by: paidById,
-              title: item.title,
-              amount: item.amount,
-              date: item.date,
-              split: splitById,
-              custom: Boolean(item.custom),
-              edited: true,
-            })
-            .eq('id', item.id);
-          if (error) return false;
-        } else {
-          const { error } = await supabase.from('expenses').upsert(
-            {
-              id: item.id,
-              group_id: item.group,
-              paid_by: paidById,
-              created_by: item.createdById ?? userId,
-              title: item.title,
-              amount: item.amount,
-              date: item.date,
-              split: splitById,
-              custom: Boolean(item.custom),
-              edited: Boolean(item.edited),
-              deleted: Boolean(item.deleted),
-            },
-            { onConflict: 'id' }
-          );
-          if (error) return false;
-        }
       }
 
-      // Send real-time notifications to group members
-      const recipients = memberList.length
-        ? memberList.map((m) => m.id)
-        : [userId];
-      const noticeTitle = item.edited
-        ? 'Transaksi diedit'
-        : isDeposit
-          ? 'Setoran baru'
-          : 'Pengeluaran baru';
-      const noticeIcon: NoticeIconKey = item.edited
-        ? 'edit'
-        : isDeposit
-          ? 'deposit'
-          : 'expense';
-      const noticeTone: Tone = item.edited
-        ? 'violet'
-        : isDeposit
-          ? 'mint'
-          : 'red';
+      const whoId = item.whoId ?? findMemberId(item.who);
+      const payload = { ...item, whoId, splitById };
 
-      await supabase.from('notifications').insert(
-        recipients.map((recipientId) => ({
-          user_id: recipientId,
-          group_id: item.group,
-          actor_id: userId,
-          title: noticeTitle,
-          text: `${item.title} · ${money(item.amount)}`,
-          icon: noticeIcon,
-          tone: noticeTone,
-          target: 'transaction',
-          ref: item.id,
-          read: recipientId === userId,
-        }))
-      );
+      if (item.op === 'edit') {
+        const res = await transactionsApi.update(item.id, payload);
+        return res.ok;
+      }
 
-      return true;
+      const res = await transactionsApi.create(payload);
+      return res.ok;
     },
     [userId, groups]
   );
@@ -802,7 +480,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
       const remaining: Tx[] = [];
       let succeeded = 0;
       for (const item of pending) {
-        const ok = await pushTxToSupabase(item);
+        const ok = await pushTxToServer(item);
         if (ok) {
           succeeded += 1;
         } else {
@@ -828,7 +506,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
     syncTick,
     online,
     pending,
-    pushTxToSupabase,
+    pushTxToServer,
     setPendingQueue,
     setSentCount,
     setLastSync,
@@ -934,7 +612,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
         return { ok: true, item, destination: 'stored' };
       }
 
-      const ok = await pushTxToSupabase(item);
+      const ok = await pushTxToServer(item);
       if (!ok) {
         const queuedItem: Tx = { ...item, sync: 'pending' };
         setPendingQueue((prev) => [
@@ -961,7 +639,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
       userId,
       offline,
       setPendingQueue,
-      pushTxToSupabase,
+      pushTxToServer,
       setLastSync,
       refreshAll,
     ]
@@ -991,7 +669,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
         return true;
       }
 
-      const ok = await pushTxToSupabase(updated);
+      const ok = await pushTxToServer(updated);
       if (!ok) {
         setPendingQueue((prev) => [
           { ...updated, sync: 'pending' },
@@ -1003,7 +681,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
       await refreshAll();
       return true;
     },
-    [tx, userId, profile.name, offline, setPendingQueue, pushTxToSupabase, refreshAll]
+    [tx, userId, profile.name, offline, setPendingQueue, pushTxToServer, refreshAll]
   );
 
   const login = useCallback(
@@ -1012,10 +690,19 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
       if (!email || !password) {
         return { ok: false, error: 'Masukkan email dan kata sandi.' };
       }
-      const { error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error) {
-        return { ok: false, error: mapAuthError(error.message) };
+
+      const res = await authApi.login(email, password);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
       }
+
+      setProfile(res.profile);
+      await saveStoredSession({
+        accessToken: res.session.accessToken,
+        refreshToken: res.session.refreshToken,
+        expiresAt: res.session.expiresAt,
+        user: res.user,
+      });
       setResetDone(false);
       return { ok: true };
     },
@@ -1055,32 +742,30 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
         return { ok: false, error: problems.join(' · ') };
       }
 
-      const { data: available, error: checkErr } = await supabase.rpc(
-        'is_username_available',
-        { p_username: cleanUser }
-      );
-      if (!checkErr && available === false) {
-        return { ok: false, error: 'Username sudah dipakai. Username harus unik.' };
-      }
-
-      const { data, error } = await supabase.auth.signUp({
+      const res = await authApi.signup({
+        name: cleanName,
+        username: cleanUser,
         email: cleanEmail,
         password,
-        options: {
-          data: {
-            name: cleanName,
-            username: cleanUser,
-          },
-        },
       });
 
-      if (error) {
-        return { ok: false, error: mapAuthError(error.message) };
+      if (!res.ok) {
+        return { ok: false, error: res.error };
       }
 
-      if (!data.session) {
+      if (res.needsConfirmation || !res.session || !res.user) {
         return { ok: true, needsConfirmation: true };
       }
+
+      if (res.profile) {
+        setProfile(res.profile);
+      }
+      await saveStoredSession({
+        accessToken: res.session.accessToken,
+        refreshToken: res.session.refreshToken,
+        expiresAt: res.session.expiresAt,
+        user: res.user,
+      });
 
       return { ok: true };
     },
@@ -1093,9 +778,9 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         return { ok: false, error: 'Format email tidak valid' };
       }
-      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail);
-      if (error) {
-        return { ok: false, error: mapAuthError(error.message) };
+      const res = await authApi.forgotPassword(cleanEmail);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
       }
       setResetEmail(cleanEmail);
       return { ok: true };
@@ -1130,23 +815,18 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
         };
       }
 
-      const { error: otpError } = await supabase.auth.verifyOtp({
+      const res = await authApi.resetPassword({
         email: resetEmail,
-        token: cleanOtp,
-        type: 'recovery',
-      });
-      if (otpError) {
-        return { ok: false, error: mapAuthError(otpError.message) };
-      }
-
-      const { error: updateErr } = await supabase.auth.updateUser({
+        otp: cleanOtp,
         password,
+        confirm,
       });
-      if (updateErr) {
-        return { ok: false, error: mapAuthError(updateErr.message) };
+
+      if (!res.ok) {
+        return { ok: false, error: res.error };
       }
 
-      await supabase.auth.signOut();
+      await saveStoredSession(null);
       setResetDone(true);
       return { ok: true };
     },
@@ -1154,8 +834,69 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    await supabase.auth.signOut();
+    await notificationsApi.unregisterPushToken().catch(() => {});
+    await authApi.logout();
+    await saveStoredSession(null);
   }, []);
+
+  const updateProfile = useCallback(
+    async ({ name, username }: { name: string; username: string }): Promise<SimpleResult> => {
+      const cleanName = name.trim();
+      const cleanUser = username.trim().toLowerCase();
+      if (!cleanName) {
+        return { ok: false, error: 'Nama lengkap wajib diisi.' };
+      }
+      if (!/^[a-z0-9_.]{3,24}$/.test(cleanUser)) {
+        return {
+          ok: false,
+          error: 'Gunakan 3–24 huruf, angka, titik, atau garis bawah untuk username.',
+        };
+      }
+
+      const res = await authApi.updateProfile({ name: cleanName, username: cleanUser });
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+
+      setProfile(res.profile);
+      await refreshAll();
+      return { ok: true };
+    },
+    [refreshAll]
+  );
+
+  const changePassword = useCallback(
+    async ({
+      currentPassword,
+      newPassword,
+      confirmPassword,
+    }: {
+      currentPassword: string;
+      newPassword: string;
+      confirmPassword: string;
+    }): Promise<SimpleResult> => {
+      if (!currentPassword) {
+        return { ok: false, error: 'Masukkan kata sandi saat ini.' };
+      }
+      if (newPassword.length < 8) {
+        return { ok: false, error: 'Kata sandi baru minimal 8 karakter.' };
+      }
+      if (newPassword !== confirmPassword) {
+        return { ok: false, error: 'Konfirmasi kata sandi tidak sama.' };
+      }
+
+      const res = await authApi.changePassword({
+        currentPassword,
+        newPassword,
+        confirmPassword,
+      });
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      return { ok: true };
+    },
+    []
+  );
 
   const createGroup = useCallback(
     async (rawName: string, rawDescription: string) => {
@@ -1166,45 +907,64 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
       if (!userId) {
         return { ok: false as const, error: 'Sesi belum aktif. Silakan masuk ulang.' };
       }
-      const { data, error } = await supabase
-        .from('groups')
-        .insert({
-          name: cleanName,
-          description: rawDescription.trim(),
-          created_by: userId,
-        })
-        .select('id, name, description, invite_code')
-        .single<DbGroupRow>();
 
-      if (error || !data) {
-        return {
-          ok: false as const,
-          error: error ? mapAuthError(error.message) : 'Gagal membuat grup.',
-        };
+      const res = await groupsApi.create(cleanName, rawDescription.trim());
+      if (!res.ok) {
+        return { ok: false as const, error: res.error };
       }
 
-      const created: Group = {
-        id: data.id,
-        name: data.name,
-        description: data.description,
-        inviteCode: data.invite_code,
-        admin: true,
-        members: [profile.name],
-        memberList: [
-          {
-            id: userId,
-            name: profile.name,
-            username: profile.username,
-            role: 'admin',
-          },
-        ],
-      };
-
-      setGroupId(data.id);
+      setGroupId(res.group.id);
       await refreshAll();
-      return { ok: true as const, group: created };
+      return { ok: true as const, group: res.group };
     },
-    [userId, profile.name, profile.username, refreshAll]
+    [userId, refreshAll]
+  );
+
+  const updateGroup = useCallback(
+    async (
+      targetGroupId: string,
+      rawName: string,
+      rawDescription: string
+    ): Promise<SimpleResult> => {
+      const cleanName = rawName.trim();
+      if (!cleanName) {
+        return { ok: false, error: 'Nama grup wajib diisi.' };
+      }
+      const res = await groupsApi.update(targetGroupId, cleanName, rawDescription.trim());
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      await refreshAll();
+      return { ok: true };
+    },
+    [refreshAll]
+  );
+
+  const deleteGroup = useCallback(
+    async (targetGroupId: string): Promise<SimpleResult> => {
+      const res = await groupsApi.remove(targetGroupId);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      if (groupId === targetGroupId) {
+        setGroupId('');
+      }
+      await refreshAll();
+      return { ok: true };
+    },
+    [groupId, refreshAll]
+  );
+
+  const removeGroupMember = useCallback(
+    async (targetGroupId: string, memberId: string): Promise<SimpleResult> => {
+      const res = await groupsApi.removeMember(targetGroupId, memberId);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      await refreshAll();
+      return { ok: true };
+    },
+    [refreshAll]
   );
 
   const previewInvitation = useCallback(
@@ -1217,17 +977,17 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
       groupId?: string;
       noticeId?: string;
     }) => {
-      const { data, error } = await supabase.rpc('get_group_invitation_preview', {
-        p_code: code ? code.trim().toUpperCase() : null,
-        p_group_id: targetGroupId ?? null,
+      const res = await groupsApi.previewInvitation({
+        code: code ? code.trim().toUpperCase() : undefined,
+        groupId: targetGroupId,
       });
 
-      if (error || !data) {
-        return { ok: false as const, error: 'Kode undangan tidak ditemukan.' };
+      if (!res.ok) {
+        return { ok: false as const, error: res.error };
       }
 
       const preview: InvitationPreview = {
-        ...(data as InvitationPreview),
+        ...res.preview,
         notice_id: noticeId,
       };
       setInvitationPreview(preview);
@@ -1238,12 +998,9 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
 
   const acceptInvitation = useCallback(
     async (targetGroupId: string, noticeId?: string): Promise<SimpleResult> => {
-      const { error } = await supabase.rpc('accept_group_invitation', {
-        p_group_id: targetGroupId,
-        p_notice_id: noticeId ?? null,
-      });
-      if (error) {
-        return { ok: false, error: mapAuthError(error.message) };
+      const res = await groupsApi.acceptInvitation(targetGroupId, noticeId);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
       }
       setGroupId(targetGroupId);
       await refreshAll();
@@ -1252,45 +1009,30 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
     [refreshAll]
   );
 
-  const rejectInvitation = useCallback(
-    async (noticeId?: string) => {
-      if (!noticeId) return;
-      await supabase.from('notifications').update({ read: true }).eq('id', noticeId);
-      setNotices((prev) =>
-        prev.map((n) => (n.id === noticeId ? { ...n, read: true } : n))
-      );
-    },
-    []
-  );
+  const rejectInvitation = useCallback(async (noticeId?: string) => {
+    if (!noticeId) return;
+    setNotices((prev) =>
+      prev.map((n) => (n.id === noticeId ? { ...n, read: true } : n))
+    );
+    await notificationsApi.markRead(noticeId);
+  }, []);
 
   const searchInviteUsers = useCallback(
     async (query: string, targetGroupId: string): Promise<UserProfile[]> => {
       const clean = query.replace(/^@/, '').trim();
       if (!clean) return [];
 
-      const targetGroup = groups.find((g) => g.id === targetGroupId);
-      const existingIds = new Set((targetGroup?.memberList ?? []).map((m) => m.id));
-
-      const { data, error } = await supabase
-        .from('profiles')
-        .select('id, email, name, username')
-        .or(`username.ilike.%${clean}%,name.ilike.%${clean}%`)
-        .limit(12);
-
-      if (error || !data) return [];
-      return (data as DbProfileRow[]).filter((p) => !existingIds.has(p.id));
+      const res = await groupsApi.searchInviteUsers(targetGroupId, clean);
+      return res.ok ? res.users : [];
     },
-    [groups]
+    []
   );
 
   const inviteUserToGroup = useCallback(
     async (targetGroupId: string, target: UserProfile): Promise<SimpleResult> => {
-      const { error } = await supabase.rpc('invite_user_to_group', {
-        p_group_id: targetGroupId,
-        p_target_user_id: target.id,
-      });
-      if (error) {
-        return { ok: false, error: mapAuthError(error.message) };
+      const res = await groupsApi.inviteUser(targetGroupId, target.id);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
       }
       setRecipient(target.name);
       return { ok: true };
@@ -1302,31 +1044,35 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
     setNotices((prev) =>
       prev.map((n) => (n.id === noticeId ? { ...n, read: true } : n))
     );
-    await supabase.from('notifications').update({ read: true }).eq('id', noticeId);
+    await notificationsApi.markRead(noticeId);
   }, []);
 
   const sendReminder = useCallback(
-    async (memberName: string) => {
-      if (!userId || !group.id) return;
+    async (memberName: string): Promise<SimpleResult> => {
+      if (!userId || !group.id) {
+        return { ok: false, error: 'Sesi atau grup tidak aktif.' };
+      }
       const m = stats.members.find((item) => item.name === memberName);
       const dueAmount = m && m.balance < 0 ? -m.balance : 0;
       const targetUser = group.memberList?.find((item) => item.name === memberName);
-      if (!targetUser) return;
+      if (!targetUser) {
+        return { ok: false, error: 'Anggota tidak ditemukan.' };
+      }
 
-      await supabase.from('notifications').insert({
-        user_id: targetUser.id,
-        group_id: group.id,
-        actor_id: userId,
-        title: 'Pengingat',
-        text: `Pengingat urunan ${group.name} · ${money(dueAmount)}`,
-        icon: 'remind',
-        tone: 'amber',
-        target: 'reminded',
-        ref: memberName,
-        read: false,
+      const res = await notificationsApi.sendReminder({
+        groupId: group.id,
+        groupName: group.name,
+        targetUserId: targetUser.id,
+        memberName,
+        dueAmount,
       });
 
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+
       await refreshAll();
+      return { ok: true };
     },
     [userId, group.id, group.name, group.memberList, stats.members, refreshAll]
   );
@@ -1355,6 +1101,7 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
   const value: FinLifeContextValue = {
     hydrated,
     loadingData,
+    syncError,
     session: sessionEmail,
     userId,
     profile,
@@ -1406,7 +1153,12 @@ export function FinLifeProvider({ children }: { children: ReactNode }) {
     requestPasswordReset,
     confirmPasswordReset,
     logout,
+    updateProfile,
+    changePassword,
     createGroup,
+    updateGroup,
+    deleteGroup,
+    removeGroupMember,
     previewInvitation,
     acceptInvitation,
     rejectInvitation,

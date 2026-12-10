@@ -32,6 +32,22 @@ export default function ProfileScreen() {
       <Text style={styles.sectionTitle}>Akun dan sinkronisasi</Text>
 
       <Row
+        title="Edit profil"
+        detail="Ubah nama lengkap dan username"
+        icon={<IconTile icon="invite" />}
+        end={<Feather name="chevron-right" size={18} color={Palette.muted} />}
+        action={() => router.push('/profile/edit')}
+      />
+
+      <Row
+        title="Ubah kata sandi"
+        detail="Perbarui kata sandi akunmu"
+        icon={<IconTile icon="edit" tone="violet" />}
+        end={<Feather name="chevron-right" size={18} color={Palette.muted} />}
+        action={() => router.push('/profile/password')}
+      />
+
+      <Row
         title="Antrean sinkronisasi"
         icon={<IconTile icon="online" />}
         end={<Feather name="chevron-right" size={18} color={Palette.muted} />}
@@ -47,7 +63,7 @@ export default function ProfileScreen() {
       />
 
       <Text style={styles.note}>
-        Terhubung ke Supabase real-time dengan dukungan offline lokal.
+        Terhubung ke server FinLife dengan dukungan antrean offline lokal.
       </Text>
     </ScreenShell>
   );

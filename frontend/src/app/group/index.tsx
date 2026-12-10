@@ -124,6 +124,11 @@ export default function GroupDetailScreen() {
         <Button tone="soft" onClick={() => router.push('/group/invite')}>
           Undang anggota
         </Button>
+        {group.admin && (
+          <Button tone="soft" onClick={() => router.push('/group/settings')}>
+            Pengaturan grup (Admin)
+          </Button>
+        )}
       </View>
     </ScreenShell>
   );

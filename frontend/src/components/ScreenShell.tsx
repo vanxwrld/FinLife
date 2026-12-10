@@ -33,13 +33,14 @@ export function ScreenShell({
       edges={hasTabBar ? ['top', 'left', 'right'] : ['top', 'bottom', 'left', 'right']}>
       <KeyboardAvoidingView
         style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         <ScrollView
           style={styles.scroll}
           contentContainerStyle={[
             styles.content,
             hasTabBar ? styles.contentWithTab : styles.contentNoTab,
           ]}
+          automaticallyAdjustKeyboardInsets
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}>
           <View style={styles.inner}>

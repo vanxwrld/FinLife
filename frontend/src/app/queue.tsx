@@ -25,6 +25,7 @@ export default function QueueScreen() {
     failedCount,
     sentCount,
     syncing,
+    syncError,
     setGroupId,
     setSelectedTxId,
     retrySyncNow,
@@ -40,10 +41,10 @@ export default function QueueScreen() {
 
   return (
     <ScreenShell title="Antrean sinkronisasi" showBack>
-      <ErrorAlert message={error} />
+      <ErrorAlert message={error || syncError} />
 
       <Text style={styles.muted}>
-        Status antrean data lokal sebelum disinkronkan ke server Supabase.
+        Status antrean data lokal sebelum disinkronkan ke server.
       </Text>
 
       <Row
@@ -88,7 +89,7 @@ export default function QueueScreen() {
 
       <Text style={styles.sectionTitle}>Antrian pengiriman</Text>
 
-      {syncing && <Banner>Menyinkronkan ke Supabase…</Banner>}
+      {syncing && <Banner>Menyinkronkan ke server…</Banner>}
 
       {pending.map((t) => (
         <Row
@@ -112,7 +113,7 @@ export default function QueueScreen() {
       {!pending.length && (
         <Banner tone={sentCount ? 'mint' : 'blue'}>
           {sentCount
-            ? 'Semua transaksi tersinkron ke Supabase'
+            ? 'Semua transaksi tersinkron ke server'
             : 'Tidak ada transaksi dalam antrean.'}
         </Banner>
       )}

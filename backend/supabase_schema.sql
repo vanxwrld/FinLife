@@ -14,9 +14,12 @@ create table if not exists public.profiles (
   email text not null default '',
   name text not null,
   username text not null unique,
+  push_token text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.profiles add column if not exists push_token text;
 
 create or replace function public.generate_invite_code()
 returns text
@@ -482,18 +485,50 @@ language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_already_member boolean;
+  v_group_name text;
+  v_actor_name text;
 begin
   if auth.uid() is null then
     raise exception 'Unauthenticated';
   end if;
 
-  if not exists (select 1 from public.groups where id = p_group_id) then
+  select name into v_group_name from public.groups where id = p_group_id;
+  if v_group_name is null then
     raise exception 'Grup tidak ditemukan';
   end if;
+
+  select exists (
+    select 1 from public.group_members
+    where group_id = p_group_id and user_id = auth.uid()
+  ) into v_already_member;
 
   insert into public.group_members (group_id, user_id, role)
   values (p_group_id, auth.uid(), 'member')
   on conflict (group_id, user_id) do nothing;
+
+  if not v_already_member then
+    select name into v_actor_name from public.profiles where id = auth.uid();
+
+    insert into public.notifications (
+      user_id, group_id, actor_id, title, text, icon, tone, target, ref, read
+    )
+    select
+      gm.user_id,
+      p_group_id,
+      auth.uid(),
+      'Anggota baru',
+      coalesce(v_actor_name, 'Teman') || ' bergabung ke ' || coalesce(v_group_name, 'grup'),
+      'invite',
+      'mint',
+      'invitation',
+      p_group_id::text,
+      false
+    from public.group_members gm
+    where gm.group_id = p_group_id
+      and gm.user_id <> auth.uid();
+  end if;
 
   if p_notice_id is not null then
     update public.notifications

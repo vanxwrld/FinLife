@@ -602,7 +602,7 @@ export function SyncStatusPill({
           ? `Mode offline · ${pendingCount} menunggu`
           : lastSync
             ? `Tersinkron · ${localTime(lastSync)}`
-            : 'Terhubung ke Supabase'}
+            : 'Terhubung ke server'}
       </Text>
     </Pressable>
   );

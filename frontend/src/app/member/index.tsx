@@ -6,6 +6,7 @@ import {
   Avatar,
   Button,
   Details,
+  ErrorAlert,
   IconTile,
   MemberStatusBadge,
   Row,
@@ -25,6 +26,7 @@ export default function MemberDetailScreen() {
   } = useFinLife();
 
   const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
 
   const m = stats.members.find((n) => n.name === selectedMember);
   const expenses = stats.costs.filter((t) => Boolean(t.split?.[selectedMember]));
@@ -74,14 +76,21 @@ export default function MemberDetailScreen() {
         ))}
       </View>
 
+      <ErrorAlert message={error} />
+
       {(m?.balance ?? 0) < 0 && (
         <Button
           disabled={sending}
           onClick={async () => {
             if (sending) return;
+            setError('');
             setSending(true);
             try {
-              await sendReminder(selectedMember);
+              const res = await sendReminder(selectedMember);
+              if (!res.ok) {
+                setError(res.error);
+                return;
+              }
               router.push('/member/reminded');
             } finally {
               setSending(false);

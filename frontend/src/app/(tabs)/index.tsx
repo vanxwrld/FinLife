@@ -39,6 +39,7 @@ export default function HomeScreen() {
     offline,
     pending,
     lastSync,
+    syncError,
     startDraft,
     getGroupStats,
   } = useFinLife();
@@ -78,11 +79,15 @@ export default function HomeScreen() {
         </Pressable>
       </View>
 
-      {offline && (
+      {offline ? (
         <Banner tone="amber" icon="offline" onClick={() => router.push('/queue')}>
           Mode offline · {pending.length} transaksi menunggu
         </Banner>
-      )}
+      ) : syncError ? (
+        <Banner tone="red" icon="offline" onClick={() => router.push('/queue')}>
+          {syncError}
+        </Banner>
+      ) : null}
 
       {/* Hero summary card */}
       <HeroCard style={styles.heroCompact}>
